@@ -1,11 +1,52 @@
-<div align="center">
+# BG Remover
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+単色背景（グリーンバック・マゼンタ・ブルー・白など）のイラストを、**髪の隙間や半透明エッジまで綺麗に透過＋色移り除去（unmix / despill）**して RGBA PNG で保存できる、完全ブラウザ完結型のWebツールです。
 
-  <h1>Built with AI Studio</h2>
+画像はすべてブラウザ内で処理・書き出しされ、外部サーバーには一切送信されません。
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+## 公開ページ（GitHub Pages）
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+`https://oriphi0311.github.io/bg-remover-web/`
 
-</div>
+※ リポジトリの **Settings → Pages → Build and deployment → Source** を **GitHub Actions** に設定すると、`main` ブランチへのプッシュ時に自動公開されます。
+
+## 主な機能
+
+- **お悩み別プリセット（ワンクリック）**
+  - 「おまかせ（標準）」「フチ・もやを強く消す」「髪・羽根を残す」「瞳・服の抜けを防ぐ」からすぐ選べます。
+- **背景色の自動判定＆スポイト**
+  - 四辺の中央値からの自動判定、11色のプリセット、カラーピッカー、画像上のスポイトに対応。
+- **高精度ソフトマット＆デスピル（`詳細調整` に格納）**
+  - 純緑背景は「緑超過量 `G - max(R, B)`」、その他は「加重RGB距離」で計算。
+  - 半透明エッジの混色分離（unmix）と色別デスピル強度調整に対応。
+  - 各設定項目の `?` マークにマウスを置く（スマホはタップ）と説明が表示されます。
+- **手動マスクブラシ＆比較ビュー**
+  - 「残す (B)」「消す (E)」ブラシと取り消し / やり直し（`Ctrl+Z` / `Ctrl+Shift+Z`）。
+  - 左右比較スライダー、アルファ確認表示、黒・白・赤のプレビュー背景切替に対応。
+- **複数枚の一括処理＆ZIP保存**
+  - 立ち絵差分などに現在の設定を一括適用し、まとめて ZIP で書き出せます。
+
+## ローカル開発
+
+```bash
+npm install
+npm run dev
+```
+
+ビルド確認:
+
+```bash
+npm run build
+```
+
+## ショートカット
+
+| キー | 動作 |
+|---|---|
+| `V` / `Space` 長押し | 画面移動（パン） |
+| マウスホイール | 拡大・縮小 |
+| `I` | 背景色スポイト |
+| `B` / `E` | 残すブラシ / 消すブラシ |
+| `[` / `]` | ブラシサイズ調整 |
+| `1` / `2` / `3` / `4` | 透過後 / 比較 / 元画像 / アルファ表示 |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | マスクの取り消し / やり直し |

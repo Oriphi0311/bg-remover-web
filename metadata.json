@@ -1,0 +1,6 @@
+{
+  "name": "BG Remover",
+  "description": "単色背景を透過・混色分離（unmix）・デスピルしてPNGで書き出す完全ブラウザ完結型スタジオツール。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
