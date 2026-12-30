@@ -11,7 +11,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { BackdropMode, QueueItem, ToolMode, ViewMode } from '../types';
+import type { BackdropMode, CropBounds, QueueItem, ToolMode, ViewMode } from '../types';
 import { rgbToHex } from '../lib/bgRemoverEngine';
 import sampleGreenImg from '../assets/images/sample_green_character_1798566795349.jpg';
 import sampleMagentaImg from '../assets/images/sample_magenta_character_1798566798056.jpg';
@@ -21,6 +21,7 @@ interface CanvasStageProps {
   item: QueueItem | null;
   processedImageData: ImageData | null;
   alphaPreviewData: ImageData | null;
+  cropPreviewBounds: CropBounds | null;
   tool: ToolMode;
   onToolChange: (tool: ToolMode) => void;
   viewMode: ViewMode;
@@ -59,6 +60,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   item,
   processedImageData,
   alphaPreviewData,
+  cropPreviewBounds,
   tool,
   onToolChange,
   viewMode,
@@ -583,7 +585,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             />
 
             <p className="text-xs text-[#64748b] mt-5">
-              対応形式: PNG / JPG / WebP / BMP · 一括処理とZIP書き出しに対応
+              対応形式: PNG / JPG / WebP / BMP · Ctrl+V で画像を直接貼り付け可能
             </p>
           </div>
 
@@ -714,6 +716,21 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
                   />
                 </div>
               </>
+            )}
+
+            {/* Auto-crop boundary preview */}
+            {cropPreviewBounds && (
+              <div
+                className="absolute pointer-events-none z-10"
+                style={{
+                  left: cropPreviewBounds.x,
+                  top: cropPreviewBounds.y,
+                  width: cropPreviewBounds.width,
+                  height: cropPreviewBounds.height,
+                  border: `${Math.max(1.5 / zoom, 1)}px dashed #60a5fa`,
+                  boxShadow: `0 0 0 9999px rgba(0, 0, 0, 0.25)`,
+                }}
+              />
             )}
           </div>
 

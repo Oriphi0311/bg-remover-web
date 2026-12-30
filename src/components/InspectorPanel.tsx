@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   ChevronDown,
+  ClipboardCopy,
   Copy,
   Download,
   Pipette,
@@ -8,6 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  CropBounds,
   DespillOption,
   ProcessingSettings,
   ProcessStats,
@@ -20,7 +22,10 @@ interface InspectorPanelProps {
   hasItem: boolean;
   settings: ProcessingSettings;
   stats: ProcessStats | null;
+  cropPreviewBounds: CropBounds | null;
   suffix: string;
+  autoCrop: boolean;
+  cropPadding: number;
   tool: ToolMode;
   brushSize: number;
   hasMask: boolean;
@@ -28,10 +33,13 @@ interface InspectorPanelProps {
   onChangeSettings: (patch: Partial<ProcessingSettings>) => void;
   onResetSettings: () => void;
   onChangeSuffix: (suffix: string) => void;
+  onChangeAutoCrop: (enabled: boolean) => void;
+  onChangeCropPadding: (padding: number) => void;
   onActivateEyedropper: () => void;
   onChangeBrushSize: (size: number) => void;
   onClearMask: () => void;
   onApplyToAll: () => void;
+  onCopyCurrent: () => void;
   onDownloadCurrent: () => void;
   onDownloadAllZip: () => void;
   isExportingZip: boolean;
@@ -60,7 +68,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   hasItem,
   settings,
   stats,
+  cropPreviewBounds,
   suffix,
+  autoCrop,
+  cropPadding,
   tool,
   brushSize,
   hasMask,
@@ -68,10 +79,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onChangeSettings,
   onResetSettings,
   onChangeSuffix,
+  onChangeAutoCrop,
+  onChangeCropPadding,
   onActivateEyedropper,
   onChangeBrushSize,
   onClearMask,
   onApplyToAll,
+  onCopyCurrent,
   onDownloadCurrent,
   onDownloadAllZip,
   isExportingZip,
@@ -120,12 +134,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         despill: 'auto',
         despillStrength: 1.0,
         contiguousOnly: false,
+        edgeShrink: 0,
       },
     },
     {
       id: 'clean_edge',
       label: 'フチ・もやを強く消す',
-      description: '輪郭に残った薄い色やもやを強めに除去',
+      description: '輪郭に残った薄い色やもやを強めに除去（1px収縮あり）',
       patch: {
         low: isPureGreenMethod ? 28 : 88,
         high: isPureGreenMethod ? 118 : 185,
@@ -134,6 +149,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         despill: 'auto',
         despillStrength: 1.0,
         contiguousOnly: false,
+        edgeShrink: 1,
       },
     },
     {
@@ -148,6 +164,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         despill: 'auto',
         despillStrength: 0.85,
         contiguousOnly: false,
+        edgeShrink: 0,
       },
     },
     {
@@ -162,6 +179,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         despill: 'auto',
         despillStrength: 0.65,
         contiguousOnly: true,
+        edgeShrink: 0,
       },
     },
   ];
@@ -173,7 +191,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     settings.unmix === p.patch.unmix &&
     settings.despill === p.patch.despill &&
     settings.despillStrength === p.patch.despillStrength &&
-    settings.contiguousOnly === p.patch.contiguousOnly;
+    settings.contiguousOnly === p.patch.contiguousOnly &&
+    settings.edgeShrink === p.patch.edgeShrink;
 
   return (
     <aside className="w-full lg:w-[300px] max-h-[44%] lg:max-h-none shrink-0 border-t lg:border-t-0 lg:border-l border-[#242934] bg-[#14171e] flex flex-col lg:h-full overflow-hidden">
@@ -389,6 +408,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   onChange={(val) => onChangeSettings({ gamma: val })}
                 />
 
+                <SliderRow
+                  label="輪郭の削り (収縮)"
+                  helpText="透過した境界だけを内側に1〜4px削ります。しきい値を上げずに、頑固な緑や白の1pxフチを綺麗に落としたいときに有効です。"
+                  value={settings.edgeShrink}
+                  min={0}
+                  max={4}
+                  step={1}
+                  unit="px"
+                  onChange={(val) => onChangeSettings({ edgeShrink: val })}
+                />
+
                 <div className="space-y-2.5 pt-1">
                   <ToggleRow
                     label="混色分離 (Unmix)"
@@ -443,7 +473,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
                 <SliderRow
                   label="デスピル強度"
-                  helpText="色移り除去の効き具合です。100%でremove_green.pyと同じ強さになります。緑の服や瞳がくすんで見える場合は下げてください。"
+                  helpText="色移り除去の効き具合です。100%で標準の強さになります。緑の服や瞳がくすんで見える場合は下げてください。"
                   value={Math.round(settings.despillStrength * 100)}
                   min={0}
                   max={100}
@@ -496,11 +526,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         {stats && (
           <section className="p-4 space-y-2">
             <div className="flex items-center justify-between text-xs">
-              <span className="text-[#64748b]">解像度</span>
+              <span className="text-[#64748b]">元サイズ</span>
               <span className="font-mono tabular-nums text-[#cbd5e1]">
                 {stats.width} × {stats.height}
               </span>
             </div>
+            {autoCrop && cropPreviewBounds && (
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#64748b]">保存サイズ</span>
+                <span className="font-mono tabular-nums text-[#93c5fd]">
+                  {cropPreviewBounds.width} × {cropPreviewBounds.height}
+                </span>
+              </div>
+            )}
             <div className="flex items-center justify-between text-xs">
               <span className="text-[#64748b]">透過面積</span>
               <span className="font-mono tabular-nums text-[#cbd5e1]">
@@ -527,7 +565,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <h2 className="text-xs font-semibold text-[#e2e8f0]">書き出し設定</h2>
               <HelpTip
                 title="書き出し設定"
-                text="保存するPNGファイル名の末尾に付ける文字を指定できます。複数枚を読み込んでいるときは「現在の設定を全枚に適用」で立ち絵差分などに同じ設定をまとめて反映できます。"
+                text="余白の自動トリミングや保存するPNGファイル名の末尾を指定できます。複数枚あるときは「全枚に適用」で同じ設定をまとめて反映できます。"
               />
             </div>
             <button
@@ -540,6 +578,27 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               初期値に戻す
             </button>
           </div>
+
+          <ToggleRow
+            label="余白を自動トリミング"
+            description="保存・コピー時に周りの透明部分を削除"
+            helpText="キャラや素材の周りの不要な透明余白を自動で切り詰めます。アイコンやサムネ素材にそのまま使いたいときに便利です。"
+            checked={autoCrop}
+            onChange={onChangeAutoCrop}
+          />
+          {autoCrop && (
+            <SliderRow
+              label="残す余白"
+              helpText="切り抜いたあとに上下左右へ少しだけ残す透明余白の幅です。"
+              value={cropPadding}
+              min={0}
+              max={64}
+              step={2}
+              unit="px"
+              onChange={onChangeCropPadding}
+            />
+          )}
+
           <label className="block space-y-1">
             <span className="text-xs text-[#94a3b8]">出力ファイル名の末尾</span>
             <input
@@ -565,15 +624,27 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
       {/* Bottom Sticky Export Footer */}
       <div className="p-4 border-t border-[#242934] bg-[#11141b] space-y-2 shrink-0">
-        <button
-          type="button"
-          disabled={!hasItem}
-          onClick={onDownloadCurrent}
-          className="w-full flex items-center justify-center gap-2 py-2.5 text-sm font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-35 disabled:pointer-events-none rounded-md transition-colors cursor-pointer"
-        >
-          <Download className="w-4 h-4" />
-          PNGをダウンロード
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={!hasItem}
+            onClick={onDownloadCurrent}
+            className="flex-1 flex items-center justify-center gap-2 py-2.5 text-sm font-medium text-white bg-[#2563eb] hover:bg-[#1d4ed8] disabled:opacity-35 disabled:pointer-events-none rounded-md transition-colors cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            PNG保存
+          </button>
+          <button
+            type="button"
+            disabled={!hasItem}
+            onClick={onCopyCurrent}
+            title="透過PNGをクリップボードにコピー"
+            className="px-3 py-2.5 flex items-center justify-center gap-1.5 text-xs font-medium text-[#e2e8f0] bg-[#1b202b] hover:bg-[#252c3b] border border-[#2e3646] disabled:opacity-35 disabled:pointer-events-none rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <ClipboardCopy className="w-4 h-4" />
+            コピー
+          </button>
+        </div>
         {queueCount > 1 && (
           <button
             type="button"

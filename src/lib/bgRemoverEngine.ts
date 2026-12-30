@@ -1,4 +1,5 @@
 import type {
+  CropBounds,
   EffectiveDespillMode,
   ProcessingSettings,
   ProcessStats,
@@ -223,6 +224,108 @@ function buildContiguousMask(
   return visited;
 }
 
+/**
+ * Separable 2-pass morphological minimum filter on alpha channel.
+ * Shrinks silhouettes inward by `radius` pixels to remove stubborn 1-3px halos.
+ */
+function erodeAlpha(
+  alphas: Float32Array<ArrayBuffer>,
+  width: number,
+  height: number,
+  radius: number,
+): Float32Array<ArrayBuffer> {
+  const r = Math.round(radius);
+  if (r <= 0) return alphas;
+
+  const temp = new Float32Array(alphas.length);
+  const out = new Float32Array(alphas.length);
+
+  // Horizontal pass
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      let minVal = alphas[row + x];
+      const start = x - r < 0 ? 0 : x - r;
+      const end = x + r >= width ? width - 1 : x + r;
+      for (let kx = start; kx <= end; kx++) {
+        const v = alphas[row + kx];
+        if (v < minVal) minVal = v;
+      }
+      temp[row + x] = minVal;
+    }
+  }
+
+  // Vertical pass
+  for (let y = 0; y < height; y++) {
+    const start = y - r < 0 ? 0 : y - r;
+    const end = y + r >= height ? height - 1 : y + r;
+    for (let x = 0; x < width; x++) {
+      let minVal = temp[y * width + x];
+      for (let ky = start; ky <= end; ky++) {
+        const v = temp[ky * width + x];
+        if (v < minVal) minVal = v;
+      }
+      out[y * width + x] = minVal;
+    }
+  }
+
+  return out;
+}
+
+export function computePaddedCropBounds(
+  contentBounds: CropBounds | null,
+  imageWidth: number,
+  imageHeight: number,
+  padding: number,
+): CropBounds | null {
+  if (!contentBounds) return null;
+  const pad = Math.max(0, Math.round(padding));
+  const x = Math.max(0, contentBounds.x - pad);
+  const y = Math.max(0, contentBounds.y - pad);
+  const right = Math.min(imageWidth, contentBounds.x + contentBounds.width + pad);
+  const bottom = Math.min(imageHeight, contentBounds.y + contentBounds.height + pad);
+  return {
+    x,
+    y,
+    width: Math.max(1, right - x),
+    height: Math.max(1, bottom - y),
+  };
+}
+
+export function cropImageData(
+  imageData: ImageData,
+  contentBounds: CropBounds | null,
+  padding: number,
+): ImageData {
+  const bounds = computePaddedCropBounds(
+    contentBounds,
+    imageData.width,
+    imageData.height,
+    padding,
+  );
+  if (!bounds) return imageData;
+  if (
+    bounds.x === 0 &&
+    bounds.y === 0 &&
+    bounds.width === imageData.width &&
+    bounds.height === imageData.height
+  ) {
+    return imageData;
+  }
+
+  const out = new Uint8ClampedArray(bounds.width * bounds.height * 4);
+  const srcStride = imageData.width * 4;
+  const dstStride = bounds.width * 4;
+  const srcData = imageData.data;
+
+  for (let y = 0; y < bounds.height; y++) {
+    const srcStart = (bounds.y + y) * srcStride + bounds.x * 4;
+    const dstStart = y * dstStride;
+    out.set(srcData.subarray(srcStart, srcStart + dstStride), dstStart);
+  }
+  return new ImageData(out, bounds.width, bounds.height);
+}
+
 export interface ProcessResult {
   imageData: ImageData;
   alphaPreviewData: ImageData;
@@ -312,10 +415,27 @@ export function processImageData(
     ? buildContiguousMask(alphas, width, height)
     : null;
 
-  // Pass 2: Gamma tightening, unmix, despill, manual mask override, and RGBA packing
+  // Prepare working alpha array (with optional contiguous protection + edge shrink)
+  let workingAlphas = alphas;
+  if (connected || settings.edgeShrink > 0) {
+    const combined = new Float32Array(total);
+    for (let i = 0; i < total; i++) {
+      combined[i] = connected && !connected[i] ? 1.0 : alphas[i];
+    }
+    workingAlphas =
+      settings.edgeShrink > 0
+        ? erodeAlpha(combined, width, height, settings.edgeShrink)
+        : combined;
+  }
+
+  // Pass 2: Gamma tightening, unmix, despill, manual mask override, bounds scan, and RGBA packing
   const out = new Uint8ClampedArray(total * 4);
   const alphaOut = new Uint8ClampedArray(total * 4);
   let transparentCount = 0;
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
 
   for (let i = 0; i < total; i++) {
     const p = i * 4;
@@ -338,7 +458,16 @@ export function processImageData(
       alphaOut[p + 1] = aByte;
       alphaOut[p + 2] = aByte;
       alphaOut[p + 3] = 255;
-      if (aByte === 0) transparentCount++;
+      if (aByte === 0) {
+        transparentCount++;
+      } else if (aByte > 4) {
+        const x = i % width;
+        const y = (i - x) / width;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
       continue;
     }
 
@@ -357,7 +486,7 @@ export function processImageData(
       continue;
     }
 
-    let a = connected && !connected[i] ? 1.0 : alphas[i];
+    let a = workingAlphas[i];
     const dist = dists[i];
     const gExcess = gExcessArr ? gExcessArr[i] : 0;
 
@@ -425,8 +554,21 @@ export function processImageData(
       alphaOut[p + 1] = aByte;
       alphaOut[p + 2] = aByte;
       alphaOut[p + 3] = 255;
+      if (aByte > 4) {
+        const x = i % width;
+        const y = (i - x) / width;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
     }
   }
+
+  const contentBounds: CropBounds | null =
+    maxX >= minX && maxY >= minY
+      ? { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1 }
+      : null;
 
   return {
     imageData: new ImageData(out, width, height),
@@ -441,6 +583,7 @@ export function processImageData(
       transparentPct: total > 0 ? (transparentCount / total) * 100 : 0,
       autoLow,
       autoHigh,
+      contentBounds,
     },
   };
 }

@@ -10,11 +10,15 @@ import {
   type ViewMode,
 } from './types';
 import {
+  computePaddedCropBounds,
+  cropImageData,
   getFileStem,
   imageDataToPngBlob,
   loadImageSource,
   processImageData,
+  type ProcessResult,
 } from './lib/bgRemoverEngine';
+import type { WorkerRequest, WorkerResponse } from './workers/bgRemover.worker';
 import { CanvasStage } from './components/CanvasStage';
 import { InspectorPanel } from './components/InspectorPanel';
 import { QueueRail } from './components/QueueRail';
@@ -91,6 +95,8 @@ export default function App() {
   const [backdrop, setBackdrop] = useState<BackdropMode>('checker');
   const [brushSize, setBrushSize] = useState(32);
   const [suffix, setSuffix] = useState('_transparent');
+  const [autoCrop, setAutoCrop] = useState(false);
+  const [cropPadding, setCropPadding] = useState(12);
   const [isExportingZip, setIsExportingZip] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -100,6 +106,18 @@ export default function App() {
   const maskUndoRef = useRef<Map<string, Int8Array[]>>(new Map());
   const maskRedoRef = useRef<Map<string, Int8Array[]>>(new Map());
   const [historyTick, setHistoryTick] = useState(0);
+
+  // Off-main-thread Web Worker state with latest-request coalescing
+  const workerRef = useRef<Worker | null>(null);
+  const workerUnavailableRef = useRef(false);
+  const workerCachedIdsRef = useRef<Set<string>>(new Set());
+  const latestRequestIdRef = useRef(0);
+  const workerBusyRef = useRef(false);
+  const pendingJobRef = useRef<{
+    item: QueueItem;
+    includeMask: boolean;
+  } | null>(null);
+  const [processedResult, setProcessedResult] = useState<ProcessResult | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
   const showToast = useCallback((message: string) => {
@@ -113,35 +131,157 @@ export default function App() {
     [items, activeId],
   );
 
-  // Compute processed result for the active item whenever its settings or mask changes
-  const processedResult = useMemo(() => {
-    if (!activeItem) return null;
-    // Reference maskVersion so in-place stroke edits recompute cleanly
+  const dispatchNextWorkerJob = useCallback(() => {
+    const worker = workerRef.current;
+    const job = pendingJobRef.current;
+    if (!worker || !job || workerBusyRef.current) return;
+    pendingJobRef.current = null;
+    workerBusyRef.current = true;
+
+    const requestId = ++latestRequestIdRef.current;
+    const { item, includeMask } = job;
+    const needsSource = !workerCachedIdsRef.current.has(item.id);
+    const transferList: Transferable[] = [];
+
+    const payload: WorkerRequest = {
+      requestId,
+      itemId: item.id,
+      settings: item.settings,
+      maskBuffer: null,
+    };
+
+    if (needsSource) {
+      const sourceCopy = item.sourceImageData.data.slice().buffer;
+      payload.sourceBuffer = sourceCopy;
+      payload.width = item.width;
+      payload.height = item.height;
+      transferList.push(sourceCopy);
+      workerCachedIdsRef.current.add(item.id);
+      if (workerCachedIdsRef.current.size > 4) {
+        const oldest = workerCachedIdsRef.current.values().next().value;
+        if (oldest && oldest !== item.id) {
+          workerCachedIdsRef.current.delete(oldest);
+        }
+      }
+    }
+
+    if (includeMask) {
+      const maskCopy = item.mask.slice().buffer;
+      payload.maskBuffer = maskCopy;
+      transferList.push(maskCopy);
+    }
+
+    worker.postMessage(payload, transferList);
+  }, []);
+
+  // Initialize Web Worker once (gracefully falls back to main thread if blocked)
+  useEffect(() => {
+    try {
+      const worker = new Worker(
+        new URL('./workers/bgRemover.worker.ts', import.meta.url),
+        { type: 'module' },
+      );
+      workerRef.current = worker;
+
+      worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+        workerBusyRef.current = false;
+        const { requestId, itemId, imageBuffer, alphaBuffer, width, height, stats } =
+          event.data;
+
+        if (requestId === latestRequestIdRef.current) {
+          const nextResult: ProcessResult = {
+            imageData: new ImageData(new Uint8ClampedArray(imageBuffer), width, height),
+            alphaPreviewData: new ImageData(new Uint8ClampedArray(alphaBuffer), width, height),
+            stats,
+          };
+          setProcessedResult(nextResult);
+          setItems((prev) =>
+            prev.map((it) => {
+              if (it.id !== itemId) return it;
+              if (
+                it.stats &&
+                it.stats.transparentPct === stats.transparentPct &&
+                it.stats.bgHex === stats.bgHex &&
+                it.stats.method === stats.method &&
+                it.stats.effectiveDespill === stats.effectiveDespill &&
+                it.stats.contentBounds?.width === stats.contentBounds?.width &&
+                it.stats.contentBounds?.height === stats.contentBounds?.height &&
+                it.stats.contentBounds?.x === stats.contentBounds?.x &&
+                it.stats.contentBounds?.y === stats.contentBounds?.y
+              ) {
+                return it;
+              }
+              return { ...it, stats };
+            }),
+          );
+        }
+
+        // Immediately run the latest queued update if one arrived during processing
+        if (pendingJobRef.current) {
+          dispatchNextWorkerJob();
+        }
+      };
+
+      worker.onerror = () => {
+        workerRef.current = null;
+        workerBusyRef.current = false;
+        workerUnavailableRef.current = true;
+      };
+
+      return () => {
+        worker.terminate();
+        workerRef.current = null;
+        workerCachedIdsRef.current.clear();
+      };
+    } catch {
+      workerUnavailableRef.current = true;
+      return undefined;
+    }
+  }, [dispatchNextWorkerJob]);
+
+  // Trigger background processing via Web Worker (or sync fallback) when active item/settings/mask change
+  useEffect(() => {
+    if (!activeItem) {
+      setProcessedResult(null);
+      return;
+    }
     void maskVersion;
-    return processImageData(
+
+    if (workerRef.current && !workerUnavailableRef.current) {
+      pendingJobRef.current = {
+        item: activeItem,
+        includeMask: activeItem.hasMask,
+      };
+      dispatchNextWorkerJob();
+      return;
+    }
+
+    // Fallback: synchronous main-thread processing
+    const res = processImageData(
       activeItem.sourceImageData,
       activeItem.settings,
       activeItem.hasMask ? activeItem.mask : undefined,
     );
-  }, [activeItem, maskVersion]);
+    setProcessedResult(res);
+  }, [
+    activeItem?.id,
+    activeItem?.settings,
+    activeItem?.hasMask,
+    maskVersion,
+    dispatchNextWorkerJob,
+  ]);
 
-  // Keep stats cached on the active queue item without causing extra loops
-  useEffect(() => {
-    if (!activeItem || !processedResult) return;
-    const nextStats = processedResult.stats;
-    if (
-      activeItem.stats &&
-      activeItem.stats.transparentPct === nextStats.transparentPct &&
-      activeItem.stats.bgHex === nextStats.bgHex &&
-      activeItem.stats.method === nextStats.method &&
-      activeItem.stats.effectiveDespill === nextStats.effectiveDespill
-    ) {
-      return;
+  const cropPreviewBounds = useMemo(() => {
+    if (!autoCrop || !activeItem || !processedResult?.stats.contentBounds) {
+      return null;
     }
-    setItems((prev) =>
-      prev.map((it) => (it.id === activeItem.id ? { ...it, stats: nextStats } : it)),
+    return computePaddedCropBounds(
+      processedResult.stats.contentBounds,
+      activeItem.width,
+      activeItem.height,
+      cropPadding,
     );
-  }, [activeItem, processedResult]);
+  }, [autoCrop, activeItem, processedResult?.stats.contentBounds, cropPadding]);
 
   const handleFilesSelected = useCallback(
     async (fileList: FileList | File[]) => {
@@ -226,6 +366,7 @@ export default function App() {
     (id: string) => {
       maskUndoRef.current.delete(id);
       maskRedoRef.current.delete(id);
+      workerCachedIdsRef.current.delete(id);
       setItems((prev) => {
         const next = prev.filter((it) => it.id !== id);
         if (activeId === id) {
@@ -383,17 +524,46 @@ export default function App() {
     showToast('手動マスクをクリアしました');
   }, [activeItem, handleBeginMaskStroke, showToast]);
 
+  const handleCopyCurrent = useCallback(async () => {
+    if (!activeItem || !processedResult) return;
+    try {
+      if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
+        showToast('お使いのブラウザは画像コピーに未対応です');
+        return;
+      }
+      const targetImage = autoCrop
+        ? cropImageData(
+            processedResult.imageData,
+            processedResult.stats.contentBounds,
+            cropPadding,
+          )
+        : processedResult.imageData;
+      const blob = await imageDataToPngBlob(targetImage);
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      showToast('透過PNGをクリップボードにコピーしました');
+    } catch {
+      showToast('コピーに失敗しました（ブラウザ権限をご確認ください）');
+    }
+  }, [activeItem, processedResult, autoCrop, cropPadding, showToast]);
+
   const handleDownloadCurrent = useCallback(async () => {
     if (!activeItem || !processedResult) return;
     try {
-      const blob = await imageDataToPngBlob(processedResult.imageData);
+      const targetImage = autoCrop
+        ? cropImageData(
+            processedResult.imageData,
+            processedResult.stats.contentBounds,
+            cropPadding,
+          )
+        : processedResult.imageData;
+      const blob = await imageDataToPngBlob(targetImage);
       const outName = `${activeItem.stem}${suffix || ''}.png`;
       triggerBlobDownload(blob, outName);
       showToast(`${outName} を保存しました`);
     } catch {
       showToast('PNGの保存に失敗しました');
     }
-  }, [activeItem, processedResult, suffix, showToast]);
+  }, [activeItem, processedResult, autoCrop, cropPadding, suffix, showToast]);
 
   const handleDownloadAllZip = useCallback(async () => {
     if (items.length === 0 || isExportingZip) return;
@@ -408,7 +578,10 @@ export default function App() {
           item.settings,
           item.hasMask ? item.mask : undefined,
         );
-        const blob = await imageDataToPngBlob(res.imageData);
+        const targetImage = autoCrop
+          ? cropImageData(res.imageData, res.stats.contentBounds, cropPadding)
+          : res.imageData;
+        const blob = await imageDataToPngBlob(targetImage);
         const base = `${item.stem}${suffix || ''}`;
         const count = usedNames.get(base) ?? 0;
         usedNames.set(base, count + 1);
@@ -424,7 +597,46 @@ export default function App() {
     } finally {
       setIsExportingZip(false);
     }
-  }, [items, isExportingZip, suffix, showToast]);
+  }, [items, isExportingZip, autoCrop, cropPadding, suffix, showToast]);
+
+  // Global clipboard paste (Ctrl+V / Cmd+V) to import images directly
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
+      ) {
+        return;
+      }
+      const clipItems = e.clipboardData?.items;
+      if (!clipItems) return;
+      const pastedFiles: File[] = [];
+      for (let i = 0; i < clipItems.length; i++) {
+        const ci = clipItems[i];
+        if (ci.type.startsWith('image/')) {
+          const blob = ci.getAsFile();
+          if (blob) {
+            const ext = ci.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+            const stamp = new Date()
+              .toISOString()
+              .replace(/[-:T.]/g, '')
+              .slice(0, 14);
+            pastedFiles.push(
+              new File([blob], `pasted_${stamp}.${ext}`, { type: ci.type }),
+            );
+          }
+        }
+      }
+      if (pastedFiles.length > 0) {
+        e.preventDefault();
+        void handleFilesSelected(pastedFiles);
+        showToast('クリップボードから画像を読み込みました');
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [handleFilesSelected, showToast]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -582,6 +794,7 @@ export default function App() {
           item={activeItem}
           processedImageData={processedResult?.imageData ?? null}
           alphaPreviewData={processedResult?.alphaPreviewData ?? null}
+          cropPreviewBounds={cropPreviewBounds}
           tool={tool}
           onToolChange={setTool}
           viewMode={viewMode}
@@ -605,7 +818,10 @@ export default function App() {
           hasItem={Boolean(activeItem)}
           settings={activeItem?.settings ?? DEFAULT_SETTINGS}
           stats={processedResult?.stats ?? null}
+          cropPreviewBounds={cropPreviewBounds}
           suffix={suffix}
+          autoCrop={autoCrop}
+          cropPadding={cropPadding}
           tool={tool}
           brushSize={brushSize}
           hasMask={Boolean(activeItem?.hasMask)}
@@ -613,10 +829,13 @@ export default function App() {
           onChangeSettings={handleChangeSettings}
           onResetSettings={handleResetSettings}
           onChangeSuffix={setSuffix}
+          onChangeAutoCrop={setAutoCrop}
+          onChangeCropPadding={setCropPadding}
           onActivateEyedropper={() => setTool('eyedropper')}
           onChangeBrushSize={setBrushSize}
           onClearMask={handleClearMask}
           onApplyToAll={handleApplyToAll}
+          onCopyCurrent={handleCopyCurrent}
           onDownloadCurrent={handleDownloadCurrent}
           onDownloadAllZip={handleDownloadAllZip}
           isExportingZip={isExportingZip}
@@ -665,6 +884,7 @@ export default function App() {
 
             <div className="border-t border-[#242934] pt-4 space-y-1.5 text-xs">
               {[
+                ['Ctrl+V', '画像をクリップボードから貼り付け'],
                 ['V / Space長押し', '移動・パン'],
                 ['マウスホイール', 'カーソル位置基準で拡大・縮小'],
                 ['I', '背景色スポイト'],

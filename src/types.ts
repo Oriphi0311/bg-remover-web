@@ -40,6 +40,15 @@ export interface ProcessingSettings {
   despillStrength: number;
   /** Only erase background regions connected to image borders */
   contiguousOnly: boolean;
+  /** Morphological alpha edge shrink radius in pixels (0 = off, 1-4px) */
+  edgeShrink: number;
+}
+
+export interface CropBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface ProcessStats {
@@ -52,6 +61,8 @@ export interface ProcessStats {
   transparentPct: number;
   autoLow: number;
   autoHigh: number;
+  /** Tight bounding box around non-transparent pixels (alpha > 4) */
+  contentBounds: CropBounds | null;
 }
 
 export interface QueueItem {
@@ -85,4 +96,5 @@ export const DEFAULT_SETTINGS: ProcessingSettings = {
   despill: 'auto',
   despillStrength: 1.0,
   contiguousOnly: false,
+  edgeShrink: 0,
 };
